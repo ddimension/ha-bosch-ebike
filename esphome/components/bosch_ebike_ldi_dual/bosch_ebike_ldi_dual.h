@@ -7,9 +7,11 @@
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/sensor/sensor.h"
 #include "livedata_decoder.h"
+#include "bond_sync.h"
 #include <string>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace esphome {
 namespace bosch_ebike_ldi_dual {
@@ -107,7 +109,11 @@ struct PeerMac {
   }
 };
 
-class BoschEbikeLdiDual : public Component {
+class BoschEbikeLdiDual : public Component
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+    , public bond_sync::Host
+#endif
+{
  public:
   void setup() override;
   void loop() override;
@@ -189,6 +195,8 @@ class BoschEbikeLdiDual : public Component {
   // advertising so the second can still be found/reconnect.
   bool any_connected() const;
 
+  // With `shared_identity: sync` both clear_bonding() variants are passed on to
+  // the other bridges: they clear the bond(s) on ALL synced bridges.
   void clear_bonding();
   // Per-slot: delete only THIS slot's bond + MAC mapping, disconnect it if live,
   // and refresh advertising. Exposed as a per-bike "Bond löschen" HA button.
@@ -230,7 +238,58 @@ class BoschEbikeLdiDual : public Component {
   // Meant for a template button, like clear_bonding().
   void export_bonds();
 
+  // ---- Bond sync between bridges (shared_identity: sync) ----
+  // Set from codegen; without a `sync:` block they are never called and the
+  // whole feature is compiled out.
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+  void set_sync_key(const char *key_hex) { this->sync_.set_key(key_hex); }
+  void add_sync_peer(const char *host) { this->sync_.add_peer(host); }
+  void set_sync_port(uint16_t port) { this->sync_.set_port(port); }
+  void set_sync_interval_ms(uint32_t ms) { this->sync_.set_interval_ms(ms); }
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC_TIME
+  void set_sync_time(time::RealTimeClock *time) { this->sync_.set_time(time); }
+#endif
+  // bond_sync::Host
+  bool sync_ready() override;
+  bool sync_collect(std::vector<bond_sync::LocalBike> &out) override;
+  bond_sync::ApplyResult sync_write(const bond_sync::Entry &e) override;
+  bond_sync::ApplyResult sync_remove(const uint8_t *addr) override;
+  int sync_slots() override;
+  bond_sync::ApplyResult sync_assign_slots(const std::vector<bond_sync::SlotAssign> &assign) override;
+  void sync_done() override;
+  bool sync_pairing_in_progress() override;
+#endif
+  // A pairing is under way or has just failed (re-pairing request, a link that
+  // dropped before it was encrypted). The bond sync then waits a few seconds
+  // before it records a vanished bond as deleted: the pairing may still finish
+  // and bring the bond back. Callable from any task.
+  void note_pairing_activity() {
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+    this->sync_.note_pairing_activity();
+#endif
+  }
+  // An explicit deletion (clear_bonding) is not a failed pairing: no hold.
+  void clear_pairing_hold() {
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+    this->sync_.clear_pairing_hold();
+#endif
+  }
+  // The bond store may have changed (pairing, re-pairing, clearing). Callable
+  // from any task, including the NimBLE host task: it only sets a flag that
+  // loop() looks at later.
+  void note_bonds_changed() {
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+    this->sync_.mark_dirty();
+#endif
+  }
+
  protected:
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+  bond_sync::BondSync sync_;
+  bool collect_bonds_(std::vector<bond_sync::LocalBike> &out);
+  bool bike_connected_(const uint8_t *addr7);
+  bool sync_changed_{false};  // the store was written since the last sync_done()
+#endif
   std::string device_name_{"HA eBike Bridge"};
 
   bool has_shared_bt_address_{false};

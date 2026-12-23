@@ -63,8 +63,8 @@ Assistant.
 
 If the bike is parked in different places, you can run one bridge at each
 spot and let them share one Bluetooth address and one set of bond keys, so the
-bike connects to whichever is in range. See
-**[SHARED_IDENTITY.md](SHARED_IDENTITY.md)**.
+bike connects to whichever is in range, and optionally sync new bonds between
+the bridges by themselves. See **[SHARED_IDENTITY.md](SHARED_IDENTITY.md)**.
 
 ### Prerequisites
 
