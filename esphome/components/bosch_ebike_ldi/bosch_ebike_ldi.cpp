@@ -4,10 +4,15 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/application.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
 
 extern "C" {
 #include "esp_bt.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -275,6 +280,267 @@ static int start_advertising() {
 // Definition of the cache declared above.
 std::string g_device_name_cache;
 
+// ---- Shared identity: bond export/import blob (format v1) -------------------
+// Several bridges can act as ONE accessory for the bike if they share the BT
+// address AND the bond records (see esphome/SHARED_IDENTITY.md). The records
+// travel as text: "v1;" + bonds joined by ";", each "<slot>:<peer_sec>:<our_sec>"
+// with both records as lowercase hex. A record is serialized field by field in
+// a fixed little-endian layout, never memcpy'd from the struct, because the
+// struct layout depends on the NimBLE config (e.g. bond_count only exists with
+// BLE_STORE_MAX_BONDS) and must not leak into a blob that other builds read.
+//   addr type 1 | addr 6 (NimBLE order) | key_size 1 | ediv 2 | rand 8 |
+//   ltk 16 | irk 16 | csrk 16 | sign_counter 4 | flags 1   = 71 bytes
+// flags: bit0 ltk_present, bit1 irk_present, bit2 csrk_present,
+//        bit3 authenticated, bit4 sc
+// This block is duplicated in the sibling component (they cannot share source
+// files); keep both copies identical.
+static constexpr size_t SEC_BLOB_LEN = 71;
+static constexpr size_t SEC_BLOB_HEX_LEN = SEC_BLOB_LEN * 2;
+
+struct SharedBond {
+  int slot;
+  struct ble_store_value_sec peer;
+  struct ble_store_value_sec our;
+};
+
+static void put_le(uint8_t *p, uint64_t v, int n) {
+  for (int i = 0; i < n; i++) p[i] = (uint8_t) (v >> (8 * i));
+}
+
+static uint64_t get_le(const uint8_t *p, int n) {
+  uint64_t v = 0;
+  for (int i = 0; i < n; i++) v |= (uint64_t) p[i] << (8 * i);
+  return v;
+}
+
+static void sec_to_blob(const struct ble_store_value_sec &s, uint8_t *out) {
+  size_t o = 0;
+  out[o++] = s.peer_addr.type;
+  std::memcpy(out + o, s.peer_addr.val, 6); o += 6;
+  out[o++] = s.key_size;
+  put_le(out + o, s.ediv, 2); o += 2;
+  put_le(out + o, s.rand_num, 8); o += 8;
+  // Keys that are flagged absent may hold stale bytes in the struct; zero them
+  // so equal records always serialize equally (the import compares blobs).
+  std::memset(out + o, 0, 48);
+  if (s.ltk_present) std::memcpy(out + o, s.ltk, 16);
+  if (s.irk_present) std::memcpy(out + o + 16, s.irk, 16);
+  if (s.csrk_present) std::memcpy(out + o + 32, s.csrk, 16);
+  o += 48;
+  put_le(out + o, s.sign_counter, 4); o += 4;
+  out[o++] = (s.ltk_present ? 0x01 : 0) | (s.irk_present ? 0x02 : 0) |
+             (s.csrk_present ? 0x04 : 0) | (s.authenticated ? 0x08 : 0) |
+             (s.sc ? 0x10 : 0);
+}
+
+static bool blob_to_sec(const uint8_t *in, struct ble_store_value_sec &s) {
+  std::memset(&s, 0, sizeof s);
+  size_t o = 0;
+  s.peer_addr.type = in[o++];
+  std::memcpy(s.peer_addr.val, in + o, 6); o += 6;
+  s.key_size = in[o++];
+  s.ediv = (uint16_t) get_le(in + o, 2); o += 2;
+  s.rand_num = get_le(in + o, 8); o += 8;
+  std::memcpy(s.ltk, in + o, 16);
+  std::memcpy(s.irk, in + o + 16, 16);
+  std::memcpy(s.csrk, in + o + 32, 16);
+  o += 48;
+  s.sign_counter = (uint32_t) get_le(in + o, 4); o += 4;
+  uint8_t flags = in[o];
+  s.ltk_present = flags & 0x01;
+  s.irk_present = (flags >> 1) & 0x01;
+  s.csrk_present = (flags >> 2) & 0x01;
+  s.authenticated = (flags >> 3) & 0x01;
+  s.sc = (flags >> 4) & 0x01;
+  // Reject what the stack would never have produced, so a garbled paste cannot
+  // plant a record NimBLE then trips over.
+  if (s.peer_addr.type > BLE_ADDR_RANDOM || s.key_size > 16 || (flags & 0xe0) != 0)
+    return false;
+  return s.ltk_present || s.irk_present || s.csrk_present;
+}
+
+static void hex_encode(const uint8_t *in, size_t n, std::string &out) {
+  static const char DIGITS[] = "0123456789abcdef";
+  for (size_t i = 0; i < n; i++) {
+    out += DIGITS[in[i] >> 4];
+    out += DIGITS[in[i] & 0x0f];
+  }
+}
+
+static int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static bool hex_decode(const char *in, size_t n_bytes, uint8_t *out) {
+  for (size_t i = 0; i < n_bytes; i++) {
+    int hi = hex_nibble(in[2 * i]);
+    int lo = hex_nibble(in[2 * i + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out[i] = (uint8_t) (hi << 4 | lo);
+  }
+  return true;
+}
+
+// "<slot>:<peer hex>:<our hex>" is exactly this long.
+static constexpr size_t SHARED_BOND_TEXT_LEN = 1 + 1 + SEC_BLOB_HEX_LEN + 1 + SEC_BLOB_HEX_LEN;
+
+// Parses the whole string before anything is applied, so a truncated or
+// mangled paste imports nothing instead of half a bond list. unique_slots is
+// for the two-bike component, where two bonds on one slot cannot both be kept.
+static bool parse_shared_bonds(const char *str, std::vector<SharedBond> &out, bool unique_slots) {
+  if (std::strncmp(str, "v1;", 3) != 0) {
+    ESP_LOGE(TAG, "Shared identity: bonds must start with \"v1;\"");
+    return false;
+  }
+  const char *p = str + 3;
+  while (true) {
+    const char *end = std::strchr(p, ';');
+    size_t len = end != nullptr ? (size_t) (end - p) : std::strlen(p);
+    size_t idx = out.size();
+    if (len != SHARED_BOND_TEXT_LEN || (p[0] != '0' && p[0] != '1') || p[1] != ':' ||
+        p[2 + SEC_BLOB_HEX_LEN] != ':') {
+      ESP_LOGE(TAG, "Shared identity: bond %u is malformed (length %u, expected %u)",
+               (unsigned) idx, (unsigned) len, (unsigned) SHARED_BOND_TEXT_LEN);
+      return false;
+    }
+    SharedBond b;
+    uint8_t blob[SEC_BLOB_LEN];
+    b.slot = p[0] - '0';
+    if (!hex_decode(p + 2, SEC_BLOB_LEN, blob) || !blob_to_sec(blob, b.peer) ||
+        !hex_decode(p + 3 + SEC_BLOB_HEX_LEN, SEC_BLOB_LEN, blob) || !blob_to_sec(blob, b.our)) {
+      ESP_LOGE(TAG, "Shared identity: bond %u has invalid hex or record data", (unsigned) idx);
+      return false;
+    }
+    if (ble_addr_cmp(&b.peer.peer_addr, &b.our.peer_addr) != 0) {
+      ESP_LOGE(TAG, "Shared identity: bond %u: peer and own record belong to different addresses",
+               (unsigned) idx);
+      return false;
+    }
+    for (const SharedBond &prev : out) {
+      if (ble_addr_cmp(&prev.peer.peer_addr, &b.peer.peer_addr) == 0) {
+        ESP_LOGE(TAG, "Shared identity: bond %u repeats an earlier peer address", (unsigned) idx);
+        return false;
+      }
+      if (unique_slots && prev.slot == b.slot) {
+        ESP_LOGE(TAG, "Shared identity: bond %u repeats slot %d", (unsigned) idx, b.slot);
+        return false;
+      }
+    }
+    out.push_back(b);
+    if (end == nullptr) return true;
+    p = end + 1;
+  }
+}
+
+// Store access goes through ble_hs_cfg.store_{read,write}_cb directly instead
+// of ble_store_{read,write}_*(): the import runs in setup() before the host
+// task exists, and ble_store_write_peer_sec() would also program the peer's IRK
+// into the controller's resolving list via HCI, which is not up yet. The host
+// restores all stored IRKs into the controller during sync anyway. Nothing else
+// touches the store this early, so skipping ble_hs_lock() is safe as well.
+enum SecState { SEC_MISSING, SEC_EQUAL, SEC_DIFFERS };
+
+static SecState store_sec_state(int obj_type, const struct ble_store_value_sec &want) {
+  union ble_store_key key;
+  union ble_store_value cur;
+  std::memset(&key, 0, sizeof key);
+  std::memset(&cur, 0, sizeof cur);
+  key.sec.peer_addr = want.peer_addr;
+  if (ble_hs_cfg.store_read_cb(obj_type, &key, &cur) != 0) return SEC_MISSING;
+  uint8_t a[SEC_BLOB_LEN], b[SEC_BLOB_LEN];
+  sec_to_blob(cur.sec, a);
+  sec_to_blob(want, b);
+  return std::memcmp(a, b, SEC_BLOB_LEN) == 0 ? SEC_EQUAL : SEC_DIFFERS;
+}
+
+static int store_sec_write(int obj_type, const struct ble_store_value_sec &sec) {
+  union ble_store_value val;
+  std::memset(&val, 0, sizeof val);
+  // bond_count (if the build has it) stays 0: the store assigns it on write.
+  val.sec = sec;
+  int rc = ble_hs_cfg.store_write_cb(obj_type, &val);
+  if (rc != 0) {
+    ESP_LOGE(TAG, "Shared identity: store write failed rc=%d%s", rc,
+             rc == BLE_HS_ESTORE_CAP ? " (bond store full, raise CONFIG_BT_NIMBLE_MAX_BONDS)" : "");
+  }
+  return rc;
+}
+
+static void store_sec_delete(int obj_type, const ble_addr_t &addr) {
+  union ble_store_key key;
+  std::memset(&key, 0, sizeof key);
+  key.sec.peer_addr = addr;
+  ble_hs_cfg.store_delete_cb(obj_type, &key);
+}
+
+static void format_addr(const uint8_t *nimble_val, char *out);
+
+// Brings one record in line with the configured blob. `yaml_wins` is true when
+// the blob is new (a fresh export was deployed): differing local records are
+// replaced. When it is the same blob as on the last boot, only MISSING records
+// are written and a differing local record is kept, because the bike was
+// re-paired locally since and silently undoing that on every boot would be
+// worse. Writes only when needed, so an unchanged boot does no NVS write.
+// Returns -1 on error, 1 if written, 0 if nothing changed.
+static int store_sec_sync(int obj_type, const struct ble_store_value_sec &sec, bool yaml_wins) {
+  SecState st = store_sec_state(obj_type, sec);
+  if (st == SEC_EQUAL) return 0;
+  if (st == SEC_DIFFERS) {
+    char addr[18];
+    format_addr(sec.peer_addr.val, addr);
+    if (!yaml_wins) {
+      ESP_LOGW(TAG, "Shared identity: local bond for %s is newer than configured bonds, keeping it; "
+                    "re-export and update all bridges", addr);
+      return 0;
+    }
+    ESP_LOGW(TAG, "Shared identity: local bond for %s differs from configured bonds, replacing", addr);
+  }
+  return store_sec_write(obj_type, sec) == 0 ? 1 : -1;
+}
+
+// Imports one bond as a whole. On a same-blob boot (!yaml_wins) a differing
+// local record means the bike was re-paired here since, so BOTH local records
+// are kept; mixing a configured peer_sec with a local our_sec would never
+// match. Returns -1 on error, 1 if something was written, 0 if nothing changed
+// (including "kept local").
+static int import_one_bond(const SharedBond &b, bool yaml_wins) {
+  SecState our_st = store_sec_state(BLE_STORE_OBJ_TYPE_OUR_SEC, b.our);
+  SecState peer_st = store_sec_state(BLE_STORE_OBJ_TYPE_PEER_SEC, b.peer);
+  if (!yaml_wins && (our_st == SEC_DIFFERS || peer_st == SEC_DIFFERS)) {
+    char a_str[18];
+    format_addr(b.peer.peer_addr.val, a_str);
+    ESP_LOGW(TAG, "Shared identity: local bond for %s is newer than configured bonds, keeping it; "
+                  "re-export and update all bridges", a_str);
+    return 0;
+  }
+  // our_sec first: a failed peer_sec write then leaves an orphan our_sec that
+  // is removed again below, never the other way round. If our_sec REPLACED a
+  // local record and the peer_sec write then fails, the pair is left mixed
+  // until the next boot; the hash is not saved on failure, so that boot
+  // retries with "YAML wins" and repairs it.
+  int r_our = store_sec_sync(BLE_STORE_OBJ_TYPE_OUR_SEC, b.our, yaml_wins);
+  int r_peer = r_our < 0 ? -1 : store_sec_sync(BLE_STORE_OBJ_TYPE_PEER_SEC, b.peer, yaml_wins);
+  if (r_peer < 0) {
+    if (r_our > 0 && our_st == SEC_MISSING) store_sec_delete(BLE_STORE_OBJ_TYPE_OUR_SEC, b.our.peer_addr);
+    return -1;
+  }
+  return (r_our > 0 || r_peer > 0) ? 1 : 0;
+}
+
+static void format_addr(const uint8_t *nimble_val, char *out) {
+  // NimBLE keeps addresses least-significant byte first; people read them the
+  // other way round.
+  std::snprintf(out, 18, "%02x:%02x:%02x:%02x:%02x:%02x", nimble_val[5], nimble_val[4],
+                nimble_val[3], nimble_val[2], nimble_val[1], nimble_val[0]);
+}
+
+// Own BT identity address in display order, filled by on_stack_sync() so
+// dump_config() and the user can find the value for `bt_address`.
+static char g_own_addr_str[18] = "";
+
 // ---- Stack lifecycle --------------------------------------------------------
 static void on_stack_reset(int reason) {
   ESP_LOGW(TAG, "BLE stack reset, reason=%d", reason);
@@ -285,6 +551,13 @@ static void on_stack_sync() {
   if (rc != 0) {
     ESP_LOGE(TAG, "ensure_addr failed: %d", rc);
     return;
+  }
+  // Log our identity address once so users can copy it into `bt_address`
+  // (shared identity). Public address = what the bike bonded with.
+  uint8_t own_addr[6];
+  if (ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, own_addr, nullptr) == 0) {
+    format_addr(own_addr, g_own_addr_str);
+    ESP_LOGI(TAG, "Bluetooth address: %s", g_own_addr_str);
   }
   ble_svc_gap_device_name_set(g_device_name_cache.c_str());
   ble_svc_gap_device_appearance_set(LDI_APPEARANCE_CYCLING);
@@ -616,6 +889,18 @@ void BoschEbikeLdi::setup() {
 
   ESP_LOGI(TAG, "Initializing Bosch eBike LDI bridge (v0.1)");
 
+  // Shared identity: the controller reads its address through
+  // esp_read_mac(ESP_MAC_BT) while nimble_port_init() brings it up, so the
+  // override has to be in place before that call.
+  if (this->has_shared_bt_address_) {
+    esp_err_t mac_err = esp_iface_mac_addr_set(this->shared_bt_address_, ESP_MAC_BT);
+    if (mac_err != ESP_OK) {
+      ESP_LOGE(TAG, "Shared identity: setting the Bluetooth address failed: %d", mac_err);
+      this->mark_failed();
+      return;
+    }
+  }
+
   // NVS is already initialized by ESPHome before our setup() runs.
   esp_err_t ret = nimble_port_init();
   if (ret != ESP_OK) {
@@ -637,6 +922,12 @@ void BoschEbikeLdi::setup() {
   ble_svc_gap_init();
   ble_svc_gatt_init();
   ble_store_config_init();  // NVS-backed bond store
+
+  // Shared identity: bonds must be in the store before the host task starts,
+  // because the host restores the peers' IRKs into the controller's resolving
+  // list during sync. Bonds written later would not resolve the bike's private
+  // address until the next reboot.
+  this->import_shared_bonds_();
 
   nimble_port_freertos_init(ble_host_task);
 }
@@ -748,6 +1039,26 @@ void BoschEbikeLdi::dump_config() {
   ESP_LOGCONFIG(TAG, "  Service UUID: 0000eb20-eaa2-11e9-81b4-2a2ae2dbcce4");
   ESP_LOGCONFIG(TAG, "  Live Data Char: 0000eb21-eaa2-11e9-81b4-2a2ae2dbcce4");
   ESP_LOGCONFIG(TAG, "  Appearance: 0x0480 (Cycling)");
+  if (g_own_addr_str[0] != '\0') ESP_LOGCONFIG(TAG, "  Bluetooth address: %s", g_own_addr_str);
+  if (this->has_shared_bt_address_ || this->shared_bonds_ != nullptr) {
+    char addr[18] = "not set";
+    if (this->has_shared_bt_address_) {
+      const uint8_t *m = this->shared_bt_address_;  // display order
+      std::snprintf(addr, sizeof addr, "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2],
+                    m[3], m[4], m[5]);
+    }
+    int n_bonds = 0;
+    for (const char *p = this->shared_bonds_; p != nullptr && *p != '\0'; p++) {
+      if (*p == ';') n_bonds++;
+    }
+    ESP_LOGCONFIG(TAG, "  Shared identity: address %s, %d bond(s) configured", addr, n_bonds);
+    // Self-check: the controller should report the address we asked for. It is
+    // not known yet if the host has not synced by the first dump.
+    if (this->has_shared_bt_address_ && g_own_addr_str[0] != '\0' &&
+        std::strcmp(addr, g_own_addr_str) != 0) {
+      ESP_LOGW(TAG, "  Controller address %s differs from configured bt_address %s", g_own_addr_str, addr);
+    }
+  }
   ESP_LOGCONFIG(TAG, "  Status: v0.6 – advertising watchdog (issue #59)");
 }
 
@@ -793,6 +1104,96 @@ void BoschEbikeLdi::on_live_data_notify(const uint8_t *data, size_t len) {
 void BoschEbikeLdi::clear_bonding() {
   ESP_LOGW(TAG, "Clearing all bonded peers from NVS");
   ble_store_clear();
+}
+
+void BoschEbikeLdi::import_shared_bonds_() {
+  if (this->shared_bonds_ == nullptr) return;
+  if (ble_hs_cfg.store_read_cb == nullptr || ble_hs_cfg.store_write_cb == nullptr ||
+      ble_hs_cfg.store_delete_cb == nullptr) {
+    ESP_LOGE(TAG, "Shared identity: bond store not initialized, nothing imported");
+    return;
+  }
+  std::vector<SharedBond> bonds;
+  if (!parse_shared_bonds(this->shared_bonds_, bonds, false)) {
+    ESP_LOGE(TAG, "Shared identity: bonds not imported (fix the string, e.g. re-export it)");
+    return;
+  }
+  // Remember which blob was imported last. A new blob (new export deployed) wins
+  // over local records; the same blob as last boot only fills in what is
+  // missing, so a later local re-pairing is not silently undone at every boot.
+  const uint32_t blob_hash = fnv1_hash(std::string(this->shared_bonds_));
+  this->bonds_hash_pref_ = global_preferences->make_preference<uint32_t>(
+      fnv1_hash(std::string("PREFKEY_shared_bonds_hash")));
+  uint32_t last_hash = 0;
+  const bool same_blob = this->bonds_hash_pref_.load(&last_hash) && last_hash == blob_hash;
+  const bool yaml_wins = !same_blob;
+  int imported = 0, written = 0;
+  bool failed = false;
+  for (const SharedBond &b : bonds) {
+    int r = import_one_bond(b, yaml_wins);
+    if (r < 0) {
+      failed = true;
+      continue;
+    }
+    written += r;
+    imported++;
+    // No slot handling here: this bridge serves one bike at a time. A blob
+    // exported from a two-bike bridge is imported in full (the bond store holds
+    // several); the slot number is only carried for the dual component.
+  }
+  // Only after every write went through: a failed boot retries with "YAML wins".
+  if (!failed && !same_blob) this->bonds_hash_pref_.save(&blob_hash);
+  ESP_LOGI(TAG, "Shared identity: imported %d bond(s), %d written", imported, written);
+}
+
+void BoschEbikeLdi::export_bonds() {
+  if (!g_ble_synced) {
+    ESP_LOGW(TAG, "Export bonds: Bluetooth host not ready yet, try again in a moment");
+    return;
+  }
+  struct Ctx {
+    std::string text;
+    int count;
+  } ctx{"v1", 0};
+  ble_store_iterate(
+      BLE_STORE_OBJ_TYPE_PEER_SEC,
+      [](int, union ble_store_value *val, void *cookie) -> int {
+        Ctx *c = static_cast<Ctx *>(cookie);
+        const struct ble_store_value_sec &peer = val->sec;
+        // This component has a single bike, so every bond is slot 0 (the
+        // slot only matters when the blob is imported by the dual component).
+        const int slot = 0;
+        union ble_store_key key;
+        union ble_store_value our;
+        std::memset(&key, 0, sizeof key);
+        std::memset(&our, 0, sizeof our);
+        key.sec.peer_addr = peer.peer_addr;
+        if (ble_store_read_our_sec(&key.sec, &our.sec) != 0) {
+          ESP_LOGW(TAG, "Export bonds: a bond has no own-key record, skipping");
+          return 0;
+        }
+        uint8_t blob[SEC_BLOB_LEN];
+        c->text += ';';
+        c->text += (char) ('0' + slot);
+        c->text += ':';
+        sec_to_blob(peer, blob);
+        hex_encode(blob, SEC_BLOB_LEN, c->text);
+        c->text += ':';
+        sec_to_blob(our.sec, blob);
+        hex_encode(blob, SEC_BLOB_LEN, c->text);
+        c->count++;
+        return 0;
+      },
+      &ctx);
+  if (ctx.count == 0) {
+    ESP_LOGW(TAG, "Export bonds: no bond to export (pair a bike on this bridge first)");
+    return;
+  }
+  // Both lines are WARN so `logger: level: WARN` still shows the export.
+  ESP_LOGW(TAG, "The next line contains the bond keys of %d bike(s): treat it like a password, "
+                "do not post it. If it is cut off, set logger: tx_buffer_size: %u or more.",
+           ctx.count, (unsigned) (ctx.text.size() + 128));
+  ESP_LOGW(TAG, "SHARED_BONDS: %s", ctx.text.c_str());
 }
 
 void BoschEbikeLdi::start_pairing() {
