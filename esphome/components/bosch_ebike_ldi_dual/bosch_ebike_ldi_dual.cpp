@@ -1,18 +1,26 @@
 #ifdef USE_ESP32
 
 #include "bosch_ebike_ldi_dual.h"
+#if defined(USE_BOSCH_EBIKE_LDI_DUAL_SYNC) && !defined(USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY)
+// codegen emits _SYNC only together with _SHARED_IDENTITY; the sync code uses its helpers.
+#error "USE_BOSCH_EBIKE_LDI_DUAL_SYNC needs USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY"
+#endif
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/application.h"
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
+#endif
 
 extern "C" {
 #include "esp_bt.h"
 #include "esp_log.h"
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 #include "esp_mac.h"
+#endif
 #include "nvs_flash.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -321,6 +329,7 @@ static void log_negotiated_conn_params(uint16_t conn_handle) {
 // Definition of the cache declared above.
 std::string g_device_name_cache_dual;
 
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 // ---- Shared identity: bond export/import blob (format v1) -------------------
 // Several bridges can act as ONE accessory for the bike if they share the BT
 // address AND the bond records (see esphome/SHARED_IDENTITY.md). The records
@@ -585,6 +594,7 @@ static void format_addr(const uint8_t *nimble_val, char *out) {
 // Own BT identity address in display order, filled by on_stack_sync() so
 // dump_config() and the user can find the value for `bt_address`.
 static char g_own_addr_str[18] = "";
+#endif  // USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 
 // ---- Stack lifecycle --------------------------------------------------------
 static void on_stack_reset(int reason) {
@@ -597,6 +607,7 @@ static void on_stack_sync() {
     ESP_LOGE(TAG, "ensure_addr failed: %d", rc);
     return;
   }
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
   // Log our identity address once so users can copy it into `bt_address`
   // (shared identity). Public address = what the bike bonded with.
   uint8_t own_addr[6];
@@ -604,6 +615,7 @@ static void on_stack_sync() {
     format_addr(own_addr, g_own_addr_str);
     ESP_LOGI(TAG, "Bluetooth address: %s", g_own_addr_str);
   }
+#endif
   ble_svc_gap_device_name_set(g_device_name_cache_dual.c_str());
   ble_svc_gap_device_appearance_set(LDI_APPEARANCE_CYCLING);
   // Open the pairing window for ~5 min after EVERY boot (not only when no bond
@@ -715,9 +727,11 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
         if (slot >= 0) {
           g_instance_dual->peer(slot) = ConnectionContext{};
           g_instance_dual->on_connect_state_change(slot, false);
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
           // A link that dropped before it was encrypted may be a pairing that
           // failed half way; see note_pairing_activity().
           if (!event->disconnect.conn.sec_state.encrypted) g_instance_dual->note_pairing_activity();
+#endif
         } else {
           ESP_LOGW(TAG, "DISCONNECT for unknown conn_handle=%u (no slot)",
                    event->disconnect.conn.conn_handle);
@@ -730,9 +744,11 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
       ESP_LOGI(TAG, "Encryption changed status=%d conn_handle=%u",
                event->enc_change.status, event->enc_change.conn_handle);
       if (event->enc_change.status == 0 && g_instance_dual) {
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
         // A pairing (or a bond-resume) just completed. Only flags the bond sync
         // to look at the store later: no store access from this callback.
         g_instance_dual->note_bonds_changed();
+#endif
         // IMPORTANT: use the conn_handle from the event itself. On bond-resume
         // reconnects NimBLE may deliver ENC_CHANGE before BLE_GAP_EVENT_CONNECT
         // to user-space, so the slot may not be assigned yet — resolve it from
@@ -866,10 +882,12 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg) {
       if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
         ble_store_util_delete_peer(&desc.peer_id_addr);
       }
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
       if (g_instance_dual) {
         g_instance_dual->note_bonds_changed();
         g_instance_dual->note_pairing_activity();
       }
+#endif
       return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
     case BLE_GAP_EVENT_PASSKEY_ACTION: {
@@ -1123,6 +1141,7 @@ void BoschEbikeLdiDual::setup() {
 
   ESP_LOGI(TAG, "Initializing Bosch eBike LDI Dual (2-bike) bridge (dual v0.1)");
 
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
   // Shared identity: the controller reads its address through
   // esp_read_mac(ESP_MAC_BT) while nimble_port_init() brings it up, so the
   // override has to be in place before that call.
@@ -1134,6 +1153,7 @@ void BoschEbikeLdiDual::setup() {
       return;
     }
   }
+#endif
 
   // NVS is already initialized by ESPHome before our setup() runs.
   esp_err_t ret = nimble_port_init();
@@ -1151,7 +1171,7 @@ void BoschEbikeLdiDual::setup() {
   ble_hs_cfg.sm_mitm = 0;
   ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
   ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-  #ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
   ble_hs_cfg.store_status_cb = sync_store_status_cb;
 #else
   ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
@@ -1161,6 +1181,7 @@ void BoschEbikeLdiDual::setup() {
   ble_svc_gatt_init();
   ble_store_config_init();  // NVS-backed bond store
 
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
   // Shared identity: bonds must be in the store before the host task starts,
   // because the host restores the peers' IRKs into the controller's resolving
   // list during sync. Bonds written later would not resolve the bike's private
@@ -1185,6 +1206,7 @@ void BoschEbikeLdiDual::setup() {
 #else
   this->import_shared_bonds_();
 #endif
+#endif  // USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 
   nimble_port_freertos_init(ble_host_task);
 }
@@ -1431,6 +1453,7 @@ void BoschEbikeLdiDual::dump_config() {
   ESP_LOGCONFIG(TAG, "  Service UUID: 0000eb20-eaa2-11e9-81b4-2a2ae2dbcce4");
   ESP_LOGCONFIG(TAG, "  Live Data Char: 0000eb21-eaa2-11e9-81b4-2a2ae2dbcce4");
   ESP_LOGCONFIG(TAG, "  Appearance: 0x0480 (Cycling)");
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
   if (g_own_addr_str[0] != '\0') ESP_LOGCONFIG(TAG, "  Bluetooth address: %s", g_own_addr_str);
   if (this->has_shared_bt_address_ || this->shared_bonds_ != nullptr) {
     char addr[18] = "not set";
@@ -1451,6 +1474,7 @@ void BoschEbikeLdiDual::dump_config() {
       ESP_LOGW(TAG, "  Controller address %s differs from configured bt_address %s", g_own_addr_str, addr);
     }
   }
+#endif
   ESP_LOGCONFIG(TAG, "  Status: dual v0.1 – per-peer slot routing + private advertising + manual pairing window");
 #ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
   this->sync_.dump_config();
@@ -1702,6 +1726,7 @@ void BoschEbikeLdiDual::clear_bonding(int slot) {
   }
 }
 
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 void BoschEbikeLdiDual::import_shared_bonds_() {
   if (this->shared_bonds_ == nullptr) return;
   if (ble_hs_cfg.store_read_cb == nullptr || ble_hs_cfg.store_write_cb == nullptr ||
@@ -1824,6 +1849,8 @@ void BoschEbikeLdiDual::export_bonds() {
            ctx.count, (unsigned) (ctx.text.size() + 128));
   ESP_LOGW(TAG, "SHARED_BONDS: %s", ctx.text.c_str());
 }
+
+#endif  // USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 
 #ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
 // ---- Bond sync: the store side ----------------------------------------------

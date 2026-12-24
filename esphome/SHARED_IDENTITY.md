@@ -51,6 +51,12 @@ others.
    ```
 
    It is also shown in the device's config dump at the start of the log.
+
+   The feature is compiled in only when the YAML has a `shared_identity:` key,
+   so a bridge without it does not print this line (and its firmware is the same
+   size as before this feature). To get the line, add an empty
+   `shared_identity:` to the bridge for one flash (ESPHome warns that it does
+   nothing else); or take the address from your router/BLE scanner.
 3. **Set `bt_address` on all bridges**, including the first, to that value
    (`0A:EB:1C:00:00:01` below is only an example, use the address from your log).
    Using the first bridge's *current* address means the existing bond stays
@@ -76,6 +82,10 @@ others.
          then:
            - lambda: 'id(ebike_dual_bridge).export_bonds();'
    ```
+
+   `export_bonds()` is only implemented in a build that has a `shared_identity:`
+   block (it is configured on that bridge anyway, see step 3). Called without it,
+   the lambda still compiles but only logs a warning.
 
    Raise the logger buffer so the line is not cut off. One bond is about 300
    characters, two bikes about 600, and the default is 512:
@@ -167,7 +177,9 @@ again after every re-pairing. With `sync:` the bridges on the same network pass
 their bonds to each other at runtime instead: after a (re-)pairing on any
 bridge, the others normally have the new keys a few seconds later (see "How
 long it takes" below), without reflash or reboot. Without a `sync:` block
-nothing changes and none of this code is compiled in.
+nothing changes and none of this code is compiled in. The same holds for the
+rest of the feature: without a `shared_identity:` key nothing of it is in the
+firmware (`USE_BOSCH_EBIKE_LDI[_DUAL]_SHARED_IDENTITY`, which `sync:` implies).
 
 ```yaml
 time:                            # optional but recommended, see "Generations"
@@ -463,6 +475,26 @@ keys by sync. A new bridge needs only the same `bt_address`, `key` and `peers`.
 The manual export path stays available as a fallback (for example for a bridge
 that is on another network): `export_bonds()` and the `bonds:` seed work as
 described above.
+
+## Firmware size
+
+Everything in this document is compiled in only when it is configured. A
+bridge without `shared_identity:` builds to the same image as before this
+feature (measured: identical flash and static RAM on ESP32, +2 bytes flash on
+ESP32-C3). Measured with ESPHome 2026.12.2 (ESP-IDF 6.1.1), the same YAML with
+only these options changed, differences against a build without the feature:
+
+| Configured | Dual, ESP32 | Single, ESP32 | Dual, ESP32-C3 |
+|---|---|---|---|
+| nothing | 0 | 0 | +2 B flash |
+| `shared_identity` (`bt_address`, `bonds`) | +4.5 KiB flash, +32 B RAM | +4.3 KiB flash, +40 B RAM | +4.9 KiB flash, +32 B RAM |
+| + `sync` | +31.5 KiB flash, +608 B RAM | +30.6 KiB flash, +616 B RAM | +34.9 KiB flash, +670 B RAM |
+| + `sync` with `time_id` | +31.7 KiB flash, +616 B RAM | +30.7 KiB flash, +616 B RAM | +35.1 KiB flash, +678 B RAM |
+
+RAM is static RAM as reported by the build; 1 KiB = 1024 bytes. With `sync`, the bridge also
+allocates about 2.5 KiB of heap once for its send and receive buffers. Most of
+the sync size is AES-GCM (PSA crypto) and the UDP socket layer; a firmware that
+already uses them elsewhere pays less.
 
 ## Things to know
 

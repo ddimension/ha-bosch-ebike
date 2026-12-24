@@ -7,11 +7,15 @@
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/sensor/sensor.h"
 #include "livedata_decoder.h"
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SYNC
 #include "bond_sync.h"
+#endif
 #include <string>
 #include <cstdint>
 #include <cstring>
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
 #include <vector>
+#endif
 
 namespace esphome {
 namespace bosch_ebike_ldi_dual {
@@ -225,6 +229,10 @@ class BoschEbikeLdiDual : public Component
   bool advertising_enabled();
 
   // ---- Shared identity (several bridges acting as one accessory) ----
+  // Compiled in only with a `shared_identity:` block (USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY);
+  // the bond sync below implies it. Without the block this is all absent, so
+  // the binary equals one built without the feature.
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
   // Set from codegen. The address is in display order (first octet as written
   // in YAML), the form esp_iface_mac_addr_set() takes.
   void set_shared_bt_address(uint8_t a0, uint8_t a1, uint8_t a2, uint8_t a3, uint8_t a4, uint8_t a5) {
@@ -237,6 +245,13 @@ class BoschEbikeLdiDual : public Component
   // Log all bonds as one "SHARED_BONDS: v1;..." line (contains key material!).
   // Meant for a template button, like clear_bonding().
   void export_bonds();
+#else
+  // A lambda on an export button may call this even when the build has no
+  // `shared_identity:`: it compiles, does nothing and says why.
+  void export_bonds() {
+    ESP_LOGW("bosch_ebike_ldi_dual", "export_bonds() needs a shared_identity: block in the YAML");
+  }
+#endif
 
   // ---- Bond sync between bridges (shared_identity: sync) ----
   // Set from codegen; without a `sync:` block they are never called and the
@@ -292,6 +307,7 @@ class BoschEbikeLdiDual : public Component
 #endif
   std::string device_name_{"HA eBike Bridge"};
 
+#ifdef USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY
   bool has_shared_bt_address_{false};
   uint8_t shared_bt_address_[6]{0, 0, 0, 0, 0, 0};
   const char *shared_bonds_{nullptr};
@@ -299,6 +315,7 @@ class BoschEbikeLdiDual : public Component
   ESPPreferenceObject bonds_hash_pref_;
   // Writes the configured bonds into the NimBLE store; runs from setup().
   void import_shared_bonds_();
+#endif
 
   // ---- Per-slot connection + data state -------------------------------------
   // Two BLE peers, two LiveData snapshots, two sets of publish plumbing. There

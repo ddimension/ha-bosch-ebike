@@ -173,7 +173,7 @@ def _shared_identity(value):
     value = SHARED_IDENTITY_SCHEMA(value or {})
     if not value:
         _LOGGER.warning(
-            "shared_identity is empty and does nothing; set bt_address and/or bonds"
+            "shared_identity is empty: it only makes the bridge log its Bluetooth address; set bt_address and/or bonds"
         )
     elif CONF_SYNC in value and CONF_BT_ADDRESS not in value:
         # Syncing bonds between bridges only makes sense when they present the
@@ -254,6 +254,8 @@ async def to_code(config):
 
     if CONF_SHARED_IDENTITY in config:
         shared = config[CONF_SHARED_IDENTITY]
+        # Everything of the feature is compiled only behind this define.
+        cg.add_define("USE_BOSCH_EBIKE_LDI_DUAL_SHARED_IDENTITY")
         if CONF_BT_ADDRESS in shared:
             cg.add(var.set_shared_bt_address(*shared[CONF_BT_ADDRESS].parts))
         if CONF_BONDS in shared:
